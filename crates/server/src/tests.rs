@@ -421,9 +421,68 @@ async fn a_panicking_handler_answers_500_and_the_connection_stays_open() {
 async fn a_body_over_the_limit_answers_413() {
     let s = start().await;
     let mut conn = connect(s.addr).await;
-    let a = send(&mut conn, Method::POST, "/markdown", &[], &[b'x'; 100]).await;
+    let a = send(&mut conn, Method::GET, "/zen", &[], &[b'x'; 100]).await;
     assert_eq!(a.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(a.json()["status"], "413");
+}
+
+#[tokio::test]
+async fn a_request_without_a_handler_answers_without_reading_its_body() {
+    // Given a server whose body limit is 64 bytes, and that has no handler for `POST /markdown`
+    let s = start().await;
+
+    // When a body over the limit is posted to a path that no operation serves, and to an
+    // operation without a handler
+    let unknown = send(
+        &mut connect(s.addr).await,
+        Method::POST,
+        "/no/such/route",
+        &[],
+        &[b'x'; 100],
+    )
+    .await;
+    let unserved = send(
+        &mut connect(s.addr).await,
+        Method::POST,
+        "/markdown",
+        &[],
+        &[b'x'; 100],
+    )
+    .await;
+
+    // Then each answers as it would with any body, 404 for the unknown path as GitHub does and
+    // 501 for the operation, and not 413
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unserved.status, StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn a_fault_answers_before_the_body_is_read() {
+    // Given a server whose body limit is 64 bytes, and a fault on `GET /zen`
+    let s = start().await;
+    let auth = ("authorization", "Bearer hubdouble-admin");
+    let fault = send(
+        &mut connect(s.addr).await,
+        Method::POST,
+        "/_hubdouble/faults",
+        &[auth],
+        br#"{"operation":"meta/get-zen","status":503}"#,
+    )
+    .await;
+    assert!(fault.status.is_success(), "{}", fault.status);
+
+    // When a body over the limit is sent to that operation
+    let a = send(
+        &mut connect(s.addr).await,
+        Method::GET,
+        "/zen",
+        &[],
+        &[b'x'; 100],
+    )
+    .await;
+
+    // Then the fault answers, as it would with any body, and not 413
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

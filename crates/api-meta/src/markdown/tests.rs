@@ -621,6 +621,22 @@ fn a_heading_anchor_keeps_the_join_controls() {
 }
 
 #[test]
+fn a_heading_whose_anchor_is_empty_has_an_empty_id() {
+    // Given a heading of an emoji alone, which the live README of `devsforge/marketplace`
+    // rendered on 2026-12-06 as `<a id="" class="anchor" aria-label="Permalink: 🎨" href="#">`
+    let text = "### 🎨\n";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then its anchor has an empty id and links to `#`
+    assert!(
+        html.contains("<a id=\"\" class=\"anchor\" aria-label=\"Permalink: 🎨\" href=\"#\">"),
+        "{html}"
+    );
+}
+
+#[test]
 fn a_delimiter_row_counts_each_of_its_columns_for_the_table_bound() {
     // Given a table of two columns whose second delimiter is a colon alone, which the parser
     // accepts, with 199 000 one-cell rows: 398 000 cells once the rows are filled
@@ -754,6 +770,39 @@ fn the_text_of_a_raw_block_is_read_through_its_character_references() {
     assert_eq!(
         html,
         "<div><a href=\"https://example.com/?a=1&amp;b=2\" rel=\"nofollow\">https://example.com/?a=1&amp;b=2</a> <a href=\"https://example.com/?c=1&amp;d=2\" rel=\"nofollow\">https://example.com/?c=1&amp;d=2</a> © &amp;lt; \u{a0}@A&amp;bogus; &amp; x &gt; y</div>\n"
+    );
+}
+
+#[test]
+fn a_numeric_reference_of_a_raw_block_to_a_c1_control_is_read_as_windows_1252() {
+    // Given a raw block with the references `&#0;` and `&#128;` to `&#150;` that the live
+    // README of `ddopson/underscore-cli` holds in its raw `<pre><code>`, rendered on 2026-12-06
+    let text = "<pre><code>&#0;&#128;&#129;&#130;&#131;&#143;&#144;&#145;&#148;&#150;</code></pre>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each reads as that README did: the characters of windows-1252 where it has one,
+    // and U+FFFD for `&#0;` and the C1 controls it leaves out
+    assert!(
+        html.contains("<code>\u{FFFD}€\u{FFFD}‚ƒ\u{FFFD}\u{FFFD}‘”–</code>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_numeric_reference_of_a_raw_block_to_a_c0_control_is_read_as_a_replacement_character() {
+    // Given a raw block with the references `&#1;` to `&#6;`, `&#21;` and `&#9;` that the live
+    // README of `ddopson/underscore-cli` holds in its raw `<pre><code>`, rendered on 2026-12-06
+    let text = "<pre><code>a&#1;b&#2;c&#3;d&#4;e&#6;f&#21;g&#9;h</code></pre>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each control reads as U+FFFD, as that README did, and the tab stays a tab
+    assert!(
+        html.contains("<code>a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g\th</code>"),
+        "{html}"
     );
 }
 

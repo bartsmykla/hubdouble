@@ -401,6 +401,7 @@ impl<'a> Writer<'_, 'a> {
             return;
         }
         let slug = self.slug(&heading.slug);
+        let prefix = if slug.is_empty() { "" } else { "user-content-" };
         let (directed, icon) = if self.settings.page {
             (" dir=\"auto\"", LINK_ICON)
         } else {
@@ -413,7 +414,7 @@ impl<'a> Writer<'_, 'a> {
             self.out,
             "<div class=\"markdown-heading\"{directed}>\
              <h{level} class=\"heading-element\"{directed}>{content}</h{level}>\
-             <a id=\"user-content-{slug}\" class=\"anchor\" aria-label=\"Permalink: "
+             <a id=\"{prefix}{slug}\" class=\"anchor\" aria-label=\"Permalink: "
         );
         html::attribute(&mut self.out, &heading.label);
         let _ = writeln!(self.out, "\" href=\"#{slug}\">{icon}</a></div>");

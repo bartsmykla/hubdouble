@@ -567,6 +567,7 @@ fn by_id_alias(path: &str) -> Option<(String, bool)> {
         .or_else(|| {
             numbered("/organizations/").map(|(tail, refused)| (format!("/orgs/o/{tail}"), refused))
         })
+        .or_else(|| numbered("/user/").map(|(tail, refused)| (format!("/users/u/{tail}"), refused)))
 }
 
 fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
@@ -582,21 +583,43 @@ fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
                 .or_else(|| tail("/organizations/", 1))
                 .map(|t| ("/organizations/", t))
         })
+        .or_else(|| tail("/users/", 1).map(|t| ("/user/", t)))
+        .or_else(|| {
+            let (id, t) = path.strip_prefix("/user/")?.split_once('/')?;
+            decimal(id).then_some(("/user/", t))
+        })
 }
 
-fn user_by_id(request: &str, target: &str) -> bool {
-    let named = request
-        .strip_prefix("/users/")
-        .and_then(|rest| rest.split_once('/'));
-    let numbered = target
-        .strip_prefix("/user/")
-        .and_then(|rest| rest.split_once('/'));
-    match (named, numbered) {
-        (Some((_, wanted)), Some((id, tail))) => {
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && tail == wanted
+fn decimal(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let mut any = false;
+    while let Some(b) = bytes.next() {
+        let digit = match b {
+            b'%' => bytes.next() == Some(b'3') && bytes.next().is_some_and(|d| d.is_ascii_digit()),
+            _ => b.is_ascii_digit(),
+        };
+        if !digit {
+            return false;
         }
-        _ => false,
+        any = true;
     }
+    any
+}
+
+fn builtin_account(request: &str) -> bool {
+    request
+        .strip_prefix("/users/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(login, _)| {
+            percent_encoding::percent_decode_str(login)
+                .decode_utf8()
+                .ok()
+        })
+        .is_some_and(|login| {
+            ["github", "web-flow"]
+                .iter()
+                .any(|builtin| login.eq_ignore_ascii_case(builtin))
+        })
 }
 
 fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
@@ -626,13 +649,16 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
         };
         let target = api_path(path);
         let github_form = match by_id_form(request) {
-            Some((alias, tail)) => target
-                .strip_prefix(alias)
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(n, t)| {
-                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && t == tail
-                }),
-            None => target == request || user_by_id(request, target),
+            Some((alias, tail)) => {
+                target
+                    .strip_prefix(alias)
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(n, t)| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && t == tail
+                    })
+                    || (builtin_account(request) && target == request)
+            }
+            None => target == request,
         };
         if !github_form {
             errors.push(format!(
@@ -1837,6 +1863,101 @@ mod tests {
                 assert!(check(&answer, &yes).is_err(), "{status} {name}");
             }
         }
+    }
+
+    #[test]
+    fn a_users_list_links_its_pages_by_account_id() {
+        // Given the Link forms of a user's followers, by ID as live
+        // `users/gaearon/followers?per_page=1` answers (2026-12-06) and by login
+        let yes = |_: &str| true;
+        let with_link = |link: &str| {
+            let mut h = github_headers();
+            h.insert("link", http::HeaderValue::from_str(link).unwrap());
+            h
+        };
+        let by_id = with_link(
+            r#"<https://api.github.com/user/810438/followers?per_page=1&page=2>; rel="next""#,
+        );
+        let by_login = with_link(
+            r#"<https://api.github.com/users/gaearon/followers?per_page=1&page=2>; rel="next""#,
+        );
+
+        // When each is checked as the answer of the list by login and by ID
+        let named = check(
+            &exchange("GET", "/users/gaearon/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+        let named_by_login = check(
+            &exchange("GET", "/users/gaearon/followers", 200, &by_login, b"[]"),
+            &yes,
+        );
+        let aliased = check(
+            &exchange("GET", "/user/810438/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+
+        // Then only the ID form passes
+        assert!(named.is_ok(), "{named:?}");
+        assert!(named_by_login.is_err());
+        assert!(aliased.is_ok(), "{aliased:?}");
+    }
+
+    #[test]
+    fn a_users_list_by_a_written_out_id_or_a_builtin_login_keeps_its_link_form() {
+        // Given the canonical ID link of user 1001, and the login links of the built-in `github`
+        // organization and `web-flow` user, which `docs/fidelity.md` says keep their pages by
+        // login
+        let yes = |_: &str| true;
+        let with_link = |link: &str| {
+            let mut h = github_headers();
+            h.insert("link", http::HeaderValue::from_str(link).unwrap());
+            h
+        };
+        let by_id = with_link(r#"<https://api.github.com/user/1001/followers?page=2>; rel="next""#);
+        let github =
+            with_link(r#"<https://api.github.com/users/github/followers?page=2>; rel="next""#);
+        let other =
+            with_link(r#"<https://api.github.com/users/alice/followers?page=2>; rel="next""#);
+
+        // When the ID list is asked with a zero-padded and a percent-encoded ID, and the
+        // login lists of `github` and of an ordinary user answer by login
+        let padded = check(
+            &exchange("GET", "/user/01001/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+        let encoded = check(
+            &exchange("GET", "/user/%31%30%30%31/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+        let builtin = check(
+            &exchange("GET", "/users/github/followers", 200, &github, b"[]"),
+            &yes,
+        );
+        let escaped =
+            with_link(r#"<https://api.github.com/users/%67ithub/followers?page=2>; rel="next""#);
+        let builtin_escaped = check(
+            &exchange("GET", "/users/%67ithub/followers", 200, &escaped, b"[]"),
+            &yes,
+        );
+        let web_flow =
+            with_link(r#"<https://api.github.com/users/web-flow/gpg_keys?page=2>; rel="next""#);
+        let builtin_web_flow = check(
+            &exchange("GET", "/users/web-flow/gpg_keys", 200, &web_flow, b"[]"),
+            &yes,
+        );
+        let ordinary = check(
+            &exchange("GET", "/users/alice/followers", 200, &other, b"[]"),
+            &yes,
+        );
+
+        // Then the aliases and the built-in logins pass, also escaped, and an ordinary user still
+        // needs the ID form
+        assert!(padded.is_ok(), "{padded:?}");
+        assert!(encoded.is_ok(), "{encoded:?}");
+        assert!(builtin.is_ok(), "{builtin:?}");
+        assert!(builtin_escaped.is_ok(), "{builtin_escaped:?}");
+        assert!(builtin_web_flow.is_ok(), "{builtin_web_flow:?}");
+        assert!(ordinary.is_err());
     }
 
     #[test]
