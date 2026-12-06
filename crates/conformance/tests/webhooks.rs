@@ -358,6 +358,52 @@ async fn a_hook_update_without_config_keeps_the_secret_and_one_whose_config_omit
 }
 
 #[tokio::test]
+async fn a_hook_patched_with_the_masked_secret_signs_its_next_delivery_with_the_mask() {
+    let server = server().await;
+    let alice = alice(&server);
+    for (hooks, secret) in [(REPO_HOOKS, "repo-secret"), (ORG_HOOKS, "org-secret")] {
+        for through_config in [true, false] {
+            // Given a new hook with a secret, whose ping is signed with it
+            let id = create(&alice, hooks, &hook(&server, secret, &["issues"], true)).await;
+            let path = format!("{hooks}/{id}");
+            drained(&server).await;
+            alice.call(Method::POST, &format!("{path}/pings")).await;
+            assert!(one(&drained(&server).await, id, "ping").signed_with(secret));
+
+            // When the config that a read answers, with its masked secret, is sent back through
+            // the configuration route or through the hook update, and the hook is pinged
+            let answer = if through_config {
+                let config = alice.get(&format!("{path}/config")).await.json();
+                assert_eq!(config["secret"], "********");
+                alice
+                    .call_json(Method::PATCH, &format!("{path}/config"), &config)
+                    .await
+            } else {
+                let config = alice.get(&path).await.json()["config"].clone();
+                assert_eq!(config["secret"], "********");
+                alice
+                    .call_json(Method::PATCH, &path, &json!({"config": config}))
+                    .await
+            };
+            alice.call(Method::POST, &format!("{path}/pings")).await;
+            let pinged = drained(&server).await;
+
+            // Then the ping is signed with the mask itself and not the earlier secret, as the
+            // signature checks of krateo-blueprints/github-provider-kog pull request 94 measured
+            // on live GitHub after a hook update
+            assert_eq!(answer.status, StatusCode::OK, "{hooks} {through_config}");
+            let ping = one(&pinged, id, "ping");
+            assert!(ping.signed_with("********"), "{hooks} {through_config}");
+            assert!(!ping.signed_with(secret), "{hooks} {through_config}");
+            assert_eq!(
+                alice.call(Method::DELETE, &path).await.status,
+                StatusCode::NO_CONTENT
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_event_reaches_every_active_hook_that_subscribes_to_it() {
     // Given
     let server = server().await;
