@@ -774,6 +774,23 @@ fn the_text_of_a_raw_block_is_read_through_its_character_references() {
 }
 
 #[test]
+fn a_numeric_reference_of_a_raw_block_to_a_c1_control_is_read_as_windows_1252() {
+    // Given a raw block with the references `&#0;` and `&#128;` to `&#150;` that the live
+    // README of `ddopson/underscore-cli` holds in its raw `<pre><code>`, rendered on 2026-12-06
+    let text = "<pre><code>&#0;&#128;&#129;&#130;&#131;&#143;&#144;&#145;&#148;&#150;</code></pre>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each reads as that README did: the characters of windows-1252 where it has one,
+    // and U+FFFD for `&#0;` and the C1 controls it leaves out
+    assert!(
+        html.contains("<code>\u{FFFD}€\u{FFFD}‚ƒ\u{FFFD}\u{FFFD}‘”–</code>"),
+        "{html}"
+    );
+}
+
+#[test]
 fn a_source_set_keeps_what_live_github_keeps() {
     // Given sources with one address and a density, with a leading space, with two addresses
     // and with a script address, whose live answer of 2026-12-01 is below
