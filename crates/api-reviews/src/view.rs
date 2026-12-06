@@ -98,6 +98,17 @@ impl<'a> View<'a> {
         );
         view.author_association =
             hubdouble_api_pulls::association(self.tx, self.repo, comment.user_id);
+        if view.subject_type == SubjectType::Line.as_str() && view.line.is_none() {
+            view.position = Some(1);
+            view.commit_id = self
+                .tx
+                .table::<crate::anchors::OutdatedAt>()
+                .get(comment.thread_id)
+                .map_or_else(
+                    || comment.original_commit_id.clone(),
+                    |o| o.commit.to_string(),
+                );
+        }
         let mut reactions = self.tx.table::<Reactions>().children(comment.id);
         if let Some(first) = reactions.next() {
             view.reactions = ReactionRollup::new(
@@ -143,10 +154,9 @@ pub struct ReviewCommentOfReview {
 }
 
 impl ReviewCommentOfReview {
-    /// `outdated_at` is the head before the push that outdated the comment's thread, a line or a
-    /// file thread; an outdated line comment without one gives its original commit.
+    /// `c` is the answer of [`View::comment`]; `outdated_at` is the head before the push that
+    /// outdated the comment's thread, a line or a file thread.
     pub fn new(c: hubdouble_render::ReviewComment, outdated_at: Option<&str>) -> Self {
-        let outdated = c.subject_type == SubjectType::Line.as_str() && c.line.is_none();
         Self {
             url: c.url,
             pull_request_review_id: c.pull_request_review_id,
@@ -154,13 +164,9 @@ impl ReviewCommentOfReview {
             node_id: c.node_id,
             diff_hunk: c.diff_hunk,
             path: c.path,
-            position: if outdated { Some(1) } else { c.position },
+            position: c.position,
             original_position: c.original_position,
-            commit_id: match outdated_at {
-                Some(commit) => commit.to_owned(),
-                None if outdated => c.original_commit_id.clone(),
-                None => c.commit_id,
-            },
+            commit_id: outdated_at.map_or(c.commit_id, str::to_owned),
             original_commit_id: c.original_commit_id,
             in_reply_to_id: c.in_reply_to_id,
             user: c.user,

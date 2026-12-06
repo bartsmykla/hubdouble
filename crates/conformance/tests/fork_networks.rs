@@ -754,6 +754,7 @@ async fn unarchiving_a_repository_moves_its_pull_requests_to_their_head_branch()
     // Given alice's reviewed and approved pull request on the archived bob/open, whose head
     // branch got a commit that changes line 1 of secret.txt while bob/open was archived
     let (server, alice, pull) = reviewed_secret_pull(false).await;
+    let reviewed = review_state(&alice, &pull).await.0;
     edit(&server, "bob/open", json!({"archived": true})).await;
     let tip = json!(push_to_secret(&server, "secret.txt").to_string());
 
@@ -761,10 +762,11 @@ async fn unarchiving_a_repository_moves_its_pull_requests_to_their_head_branch()
     edit(&server, "bob/open", json!({"archived": false})).await;
 
     // Then the pull request takes that commit as its head, alice's comment on the changed line
-    // is outdated on it, and the rule dismisses bob's approval
+    // is outdated and keeps the head it had before, as GitHub answers an outdated comment, and
+    // the rule dismisses bob's approval
     let (head, _, [line, commit], approval) = review_state(&alice, &pull).await;
     assert_eq!(head, tip);
-    assert_eq!((line, commit), (Value::Null, tip));
+    assert_eq!((line, commit), (Value::Null, reviewed));
     assert_eq!(approval, json!("DISMISSED"));
 }
 
@@ -774,6 +776,7 @@ async fn unarchiving_moves_a_pull_request_to_a_head_branch_recreated_while_archi
     // deleted, then bob/open archived, and the branch then recreated at a commit that changes
     // line 1 of secret.txt
     let (server, alice, pull) = reviewed_secret_pull(false).await;
+    let reviewed = review_state(&alice, &pull).await.0;
     let next = side_commit(&server, "secret.txt");
     set_secret(&server, fixture::ALICE_ID, None);
     edit(&server, "bob/open", json!({"archived": true})).await;
@@ -782,12 +785,12 @@ async fn unarchiving_moves_a_pull_request_to_a_head_branch_recreated_while_archi
     // When bob/open is unarchived
     edit(&server, "bob/open", json!({"archived": false})).await;
 
-    // Then the pull request takes that commit, alice's comment is outdated on it, and bob's
-    // approval is dismissed
+    // Then the pull request takes that commit, alice's comment is outdated and keeps the head it
+    // had before, and bob's approval is dismissed
     let next = json!(next.to_string());
     let (head, _, [line, commit], approval) = review_state(&alice, &pull).await;
     assert_eq!(head, next);
-    assert_eq!((line, commit), (Value::Null, next));
+    assert_eq!((line, commit), (Value::Null, reviewed));
     assert_eq!(approval, json!("DISMISSED"));
 }
 
@@ -796,18 +799,19 @@ async fn a_head_branch_recreated_at_another_commit_dismisses_a_stale_approval() 
     // Given alice's reviewed and approved pull request on bob/open, whose head branch was
     // deleted
     let (server, alice, pull) = reviewed_secret_pull(false).await;
+    let reviewed = review_state(&alice, &pull).await.0;
     let next = side_commit(&server, "secret.txt");
     set_secret(&server, fixture::ALICE_ID, None);
 
     // When the branch is recreated at a commit that changes line 1 of secret.txt
     set_secret(&server, fixture::ALICE_ID, Some(next));
 
-    // Then the pull request takes that commit, alice's comment is outdated on it, and bob's
-    // approval is dismissed at once
+    // Then the pull request takes that commit, alice's comment is outdated and keeps the head it
+    // had before, and bob's approval is dismissed at once
     let next = json!(next.to_string());
     let (head, _, [line, commit], approval) = review_state(&alice, &pull).await;
     assert_eq!(head, next);
-    assert_eq!((line, commit), (Value::Null, next));
+    assert_eq!((line, commit), (Value::Null, reviewed));
     assert_eq!(approval, json!("DISMISSED"));
 }
 
@@ -817,6 +821,7 @@ async fn a_push_while_a_pull_request_is_closed_counts_when_it_reopens() {
     // stale approvals and asks for an approval of the last push by someone else, and bob's
     // commit that changes line 1 of secret.txt while the pull request is closed
     let (server, alice, pull) = reviewed_secret_pull(true).await;
+    let reviewed = review_state(&alice, &pull).await.0;
     let closed = alice
         .call_json(Method::PATCH, &pull, &json!({"state": "closed"}))
         .await;
@@ -834,10 +839,11 @@ async fn a_push_while_a_pull_request_is_closed_counts_when_it_reopens() {
     let answer = bob.post(&format!("{pull}/reviews"), &review).await;
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
 
-    // Then the pull request takes bob's commit, alice's comment is outdated on it, bob's first
+    // Then the pull request takes bob's commit, alice's comment is outdated and keeps the commit it
+    // had when it was outdated, bob's first
     // approval is dismissed, and the pull request still needs a review, because bob pushed last
     assert_eq!(head, tip);
-    assert_eq!((line, commit), (Value::Null, tip));
+    assert_eq!((line, commit), (Value::Null, reviewed));
     assert_eq!(approval, json!("DISMISSED"));
     assert_eq!(review_decision(&alice, &pull).await, "REVIEW_REQUIRED");
 }
