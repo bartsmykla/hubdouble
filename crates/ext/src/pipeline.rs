@@ -13,6 +13,7 @@ use hubdouble_model::{ApiError, Clock};
 use hyper::body::Incoming;
 use serde_json::{Value, json};
 
+use crate::blocking::off_the_workers;
 use crate::body::ExtBody;
 use crate::catalog::GitHubCatalog;
 use crate::config::{ExtConfig, ExtensionInfo, Readiness};
@@ -223,11 +224,12 @@ impl MountedExtension {
     ///
     /// [`ExtError`] when preparation fails or panics.
     pub fn prepare_reset(&self) -> Result<ResetCommit, ExtError> {
-        catch_unwind(AssertUnwindSafe(|| self.ext.prepare_reset())).unwrap_or_else(|_| {
-            Err(ExtError::admin(ApiError::internal(
-                "Preparing extension reset panicked",
-            )))
-        })
+        off_the_workers(|| catch_unwind(AssertUnwindSafe(|| self.ext.prepare_reset())))
+            .unwrap_or_else(|_| {
+                Err(ExtError::admin(ApiError::internal(
+                    "Preparing extension reset panicked",
+                )))
+            })
     }
 
     /// Clears this extension's request log and invalidates prior cursors.
@@ -242,7 +244,7 @@ impl MountedExtension {
     /// [`ExtError`] when the extension's reset fails.
     pub fn reset(&self) -> Result<(), ExtError> {
         let commit = self.prepare_reset()?;
-        commit();
+        off_the_workers(commit);
         self.log.reset();
         Ok(())
     }

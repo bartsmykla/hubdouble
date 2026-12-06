@@ -1370,7 +1370,7 @@ async fn start_single_echo_server(
     (server, github_addr, echo_addr, stop, server_task)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn unified_reset_holds_github_write_lock_until_extension_commit_finishes() {
     use std::sync::atomic::Ordering;
 
@@ -1448,6 +1448,72 @@ async fn unified_reset_holds_github_write_lock_until_extension_commit_finishes()
     assert!(!user_present);
     assert!(ext_committed);
     assert_eq!(reset_task.await.unwrap().status, StatusCode::NO_CONTENT);
+    let post_ext = get(echo_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&post_ext.body).unwrap(),
+        json!({ "value": 0 })
+    );
+
+    stop.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_extension_reset_keeps_the_server_serving_while_its_commit_runs() {
+    use std::sync::atomic::Ordering;
+
+    // Given an extension whose reset commit pauses on a channel barrier, on a single worker
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.commit_gate = Some(Arc::new(CommitGate {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+        committed: Arc::clone(&committed),
+    }));
+    let (_server, github_addr, echo_addr, stop, server_task) = start_single_echo_server(echo).await;
+    let auth = ("authorization", "Bearer hubdouble-admin");
+    assert_eq!(
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/echo_value",
+            &[auth],
+            br#"{"value":42}"#,
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+
+    // When the extension alone is reset and its commit pauses
+    let reset_task = tokio::spawn(async move {
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/extensions/echo/reset",
+            &[auth],
+            b"",
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // Then the extension's listener still answers, with the state from before the commit
+    let mid_ext = get(echo_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mid_ext.body).unwrap(),
+        json!({ "value": 42 })
+    );
+    assert!(!committed.load(Ordering::SeqCst));
+
+    // And once released the reset answers 204 and the extension holds its seeded state
+    release_tx.send(()).unwrap();
+    assert_eq!(reset_task.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert!(committed.load(Ordering::SeqCst));
     let post_ext = get(echo_addr, "/value", &[]).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&post_ext.body).unwrap(),

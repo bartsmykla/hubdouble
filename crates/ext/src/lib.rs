@@ -1,5 +1,6 @@
 //! Extension contract and shared runtime primitives for external service doubles in `hubdouble`.
 
+mod blocking;
 mod body;
 mod catalog;
 mod config;
@@ -13,6 +14,7 @@ mod query;
 mod seed;
 mod state;
 
+pub use blocking::off_the_workers;
 pub use body::{ByteChunkStream, ExtBody};
 pub use catalog::{EmptyGitHubCatalog, GitHubCatalog, GitHubRepoRef};
 pub use config::{
