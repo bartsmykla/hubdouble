@@ -212,9 +212,11 @@ async fn a_secret_write_refuses_another_key_a_value_that_is_not_base64_and_a_bad
     )
     .await;
 
-    // Then the answer does not hold it
+    // Then the answer does not hold it, and has no errors, as the live answer that
+    // rollthecloudinc/hedge issue 276 quotes has none
     assert_eq!(echoed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!String::from_utf8_lossy(&echoed.body).contains(sent));
+    assert!(echoed.json().get("errors").is_none());
 
     // When a number is sent as the value
     let number = put(
