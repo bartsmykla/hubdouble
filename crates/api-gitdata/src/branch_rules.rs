@@ -5,8 +5,8 @@ use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, ruleset_bypass};
 use hubdouble_git::{Commit, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
 use hubdouble_model::{
-    ApiError, Conclusion, Enforcement, Repo, Rule, Ruleset, RulesetTarget, RunStatus, StatusState,
-    glob, ref_matches,
+    ApiError, Conclusion, Enforcement, Repo, Rule, Ruleset, RulesetRepository, RulesetTarget,
+    RunStatus, StatusState, glob, ref_matches,
 };
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Repos, Rulesets, Statuses, Tx};
 use serde_json::Value;
@@ -195,7 +195,15 @@ pub fn rules<'t>(
 /// an active branch ruleset of the repository or of its owner covers it.
 #[must_use]
 pub fn protected(tx: &Tx, repo: &Repo, branch: &str) -> bool {
-    BranchProtection::of(tx, repo).covers(branch)
+    let target = ruleset_repository(tx, repo);
+    tx.table::<Rulesets>().iter().any(|r| {
+        protects_branches(r, target)
+            && ref_matches(r.conditions.as_ref(), branch, &repo.default_branch)
+    })
+}
+
+fn protects_branches(r: &Ruleset, target: RulesetRepository<'_>) -> bool {
+    r.enforcement == Enforcement::Active && r.target == RulesetTarget::Branch && r.governs(target)
 }
 
 /// The active branch rulesets that govern one repository, gathered once, so many branches of
@@ -213,11 +221,7 @@ impl<'t> BranchProtection<'t> {
             rulesets: tx
                 .table::<Rulesets>()
                 .iter()
-                .filter(|r| {
-                    r.enforcement == Enforcement::Active
-                        && r.target == RulesetTarget::Branch
-                        && r.governs(target)
-                })
+                .filter(|r| protects_branches(r, target))
                 .map(|r| &**r)
                 .collect(),
             default_branch: &repo.default_branch,
