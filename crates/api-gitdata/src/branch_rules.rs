@@ -4,7 +4,10 @@ use std::sync::Arc;
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, ruleset_bypass};
 use hubdouble_git::{Commit, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
-use hubdouble_model::{ApiError, Conclusion, Repo, Rule, Ruleset, RunStatus, StatusState, glob};
+use hubdouble_model::{
+    ApiError, Conclusion, Enforcement, Repo, Rule, Ruleset, RulesetTarget, RunStatus, StatusState,
+    glob, ref_matches,
+};
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Repos, Rulesets, Statuses, Tx};
 use serde_json::Value;
 
@@ -196,6 +199,41 @@ pub fn protected(tx: &Tx, repo: &Repo, branch: &str) -> bool {
     tx.table::<Rulesets>()
         .iter()
         .any(|r| r.applies_to_branch(target, branch))
+}
+
+/// The active branch rulesets that govern one repository, gathered once, so many branches of
+/// it are judged as [`protected`] judges one without walking every ruleset again.
+pub struct BranchProtection<'t> {
+    rulesets: Vec<&'t Ruleset>,
+    default_branch: &'t str,
+}
+
+impl<'t> BranchProtection<'t> {
+    #[must_use]
+    pub fn of(tx: &'t Tx, repo: &'t Repo) -> BranchProtection<'t> {
+        let target = ruleset_repository(tx, repo);
+        BranchProtection {
+            rulesets: tx
+                .table::<Rulesets>()
+                .iter()
+                .filter(|r| {
+                    r.enforcement == Enforcement::Active
+                        && r.target == RulesetTarget::Branch
+                        && r.governs(target)
+                })
+                .map(|r| &**r)
+                .collect(),
+            default_branch: &repo.default_branch,
+        }
+    }
+
+    /// Whether `branch` is protected, as [`protected`] answers it.
+    #[must_use]
+    pub fn covers(&self, branch: &str) -> bool {
+        self.rulesets
+            .iter()
+            .any(|r| ref_matches(r.conditions.as_ref(), branch, self.default_branch))
+    }
 }
 
 /// A `parameters` value of a rule.

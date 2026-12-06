@@ -14,7 +14,7 @@ use hubdouble_store::{Deleted, Issues, Memberships, Repos, Rulesets, Table, Tx, 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::branch_rules::{Before, Guard, Via, protected, refusal};
+use crate::branch_rules::{Before, BranchProtection, Guard, Via, protected, refusal};
 use crate::common::{Links, ObjectLink, commit_or_prefix, sender};
 use crate::data::{Schema, checked, object_body, present};
 use crate::refs::nested_ref;
@@ -39,14 +39,14 @@ struct ShortBranch {
     protected: bool,
 }
 
-fn short_branch(tx: &Tx, links: &Links, repo: &Repo, r: &Ref) -> ShortBranch {
+fn short_branch(protection: &BranchProtection<'_>, links: &Links, r: &Ref) -> ShortBranch {
     let name = r.name.strip_prefix(HEADS).unwrap_or(&r.name).to_owned();
     ShortBranch {
         commit: ObjectLink {
             sha: r.target,
             url: format!("{}/commits/{}", links.api, r.target),
         },
-        protected: protected(tx, repo, &name),
+        protected: protection.covers(&name),
         name,
     }
 }
@@ -107,13 +107,13 @@ pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get("protected")
         .filter(|v| !v.is_empty())
         .map(|v| !RAILS_FALSE.contains(&v));
+    let protection = BranchProtection::of(tx, repo);
     let mut heads = sorted_heads(ctx.git(), tx, repo.id);
     if let Some(wanted) = wanted {
-        heads.retain(|r| {
-            protected(tx, repo, r.name.strip_prefix(HEADS).unwrap_or(&r.name)) == wanted
-        });
+        heads
+            .retain(|r| protection.covers(r.name.strip_prefix(HEADS).unwrap_or(&r.name)) == wanted);
     }
-    ctx.page(&heads, |r| short_branch(tx, &links, repo, r))
+    ctx.page(&heads, |r| short_branch(&protection, &links, r))
 }
 
 pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -130,10 +130,11 @@ pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> 
                 .with_docs(WHERE_HEAD_DOCS)
         })?;
     let links = Links::of(ctx)?;
+    let protection = BranchProtection::of(tx, repo);
     let heads: Vec<ShortBranch> = sorted_heads(git, tx, repo.id)
         .iter()
         .filter(|r| r.target == commit)
-        .map(|r| short_branch(tx, &links, repo, r))
+        .map(|r| short_branch(&protection, &links, r))
         .collect();
     Reply::json(&heads)
 }

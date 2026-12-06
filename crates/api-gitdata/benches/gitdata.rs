@@ -491,6 +491,15 @@ fn branch_routes(c: &mut Criterion) {
             ),
         ),
         (
+            "GET /repos/{owner}/{repo}/branches of 5000 under 2 rulesets, protected=true, the 1 protected branch",
+            (
+                "/repos/alice/public/branches",
+                "protected=true&per_page=100",
+                json,
+                "[{\"name\":\"main\"",
+            ),
+        ),
+        (
             "GET /repos/{owner}/{repo}/commits/{commit_sha}/branches-where-head of 5000 branches, 52 at the commit",
             (heads.as_str(), "", json, "\"diverged\""),
         ),
