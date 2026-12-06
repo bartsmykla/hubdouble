@@ -344,7 +344,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 continue;
             }
             let threads = followed(tx, &issue);
-            move_threads(tx, git, &issue, &threads, (head, head), false)?;
+            move_threads(tx, git, &issue, &threads, (head, head))?;
         }
         return Ok(());
     }
@@ -359,7 +359,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
         return Ok(());
     };
     let threads = followed(tx, &issue);
-    move_threads(tx, git, &issue, &threads, (old, new), change.forced)
+    move_threads(tx, git, &issue, &threads, (old, new))
 }
 
 fn open_for_threads(tx: &Tx, issue: &Issue) -> bool {
@@ -410,15 +410,7 @@ pub(crate) fn follow_head(
     if at == head {
         return Ok(());
     }
-    let forced = !git.is_ancestor(tx, issue.repo_id, at, head)?;
-    move_threads(
-        tx,
-        git,
-        issue,
-        std::slice::from_ref(thread),
-        (at, head),
-        forced,
-    )
+    move_threads(tx, git, issue, std::slice::from_ref(thread), (at, head))
 }
 
 fn move_threads(
@@ -427,7 +419,6 @@ fn move_threads(
     issue: &Issue,
     threads: &[ReviewThread],
     (old, new): (ObjectId, ObjectId),
-    forced: bool,
 ) -> Result<(), ApiError> {
     if threads.is_empty() {
         return Ok(());
@@ -482,7 +473,7 @@ fn move_threads(
             }
             None => None,
         };
-        let mut updated = moved(thread, (file, base_file), forced);
+        let mut updated = moved(thread, (file, base_file));
         if !updated.is_outdated {
             if !shown_lines.contains_key(&updated.path) {
                 let files = shown_files.get(updated.path.as_str());
@@ -637,16 +628,15 @@ impl LineMap {
 fn moved(
     thread: &ReviewThread,
     (head_file, base_file): (Option<Touched<'_>>, Option<Touched<'_>>),
-    forced: bool,
 ) -> ReviewThread {
     let map = |side: Side, line: i64| {
-        let (file, gone) = match side {
-            Side::Right => (head_file, forced),
-            Side::Left => (base_file, false),
+        let file = match side {
+            Side::Right => head_file,
+            Side::Left => base_file,
         };
         match file {
             None => Some(line),
-            Some((file, _)) if gone || file.status == FileStatus::Removed => None,
+            Some((file, _)) if file.status == FileStatus::Removed => None,
             Some((file, lines)) => lines
                 .get_or_init(|| LineMap::new(file.patch.as_deref().unwrap_or_default()))
                 .line(line),
