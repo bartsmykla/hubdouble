@@ -358,6 +358,49 @@ async fn a_hook_update_without_config_keeps_the_secret_and_one_whose_config_omit
 }
 
 #[tokio::test]
+async fn a_hook_patched_with_the_masked_secret_signs_its_next_delivery_with_the_mask() {
+    // Given a repository hook and an organization hook, each with a secret
+    let server = server().await;
+    let alice = alice(&server);
+    for (hooks, secret) in [(REPO_HOOKS, "repo-secret"), (ORG_HOOKS, "org-secret")] {
+        let id = create(&alice, hooks, &hook(&server, secret, &["issues"], true)).await;
+        let path = format!("{hooks}/{id}");
+        drained(&server).await;
+
+        // When the config that a read answers, with its masked secret, is sent back through
+        // the configuration route and through the hook update, each followed by a ping
+        let config = alice.get(&format!("{path}/config")).await.json();
+        assert_eq!(config["secret"], "********");
+        let through_config = alice
+            .call_json(Method::PATCH, &format!("{path}/config"), &config)
+            .await;
+        alice.call(Method::POST, &format!("{path}/pings")).await;
+        let after_config = drained(&server).await;
+        let read = alice.get(&path).await.json();
+        let mut sent = read["config"].clone();
+        sent["secret"] = json!("********");
+        let through_update = alice
+            .call_json(Method::PATCH, &path, &json!({"config": sent}))
+            .await;
+        alice.call(Method::POST, &format!("{path}/pings")).await;
+        let after_update = drained(&server).await;
+
+        // Then each next delivery is signed with the mask itself, not the earlier secret, as
+        // PyGithub issue 2906 reports of live GitHub and the signature checks of
+        // krateo-blueprints/github-provider-kog pull request 94 measured
+        assert_eq!(through_config.status, StatusCode::OK);
+        let ping = one(&after_config, id, "ping");
+        assert!(ping.signed_with("********"), "{hooks}");
+        assert!(!ping.signed_with(secret), "{hooks}");
+        assert_eq!(through_update.status, StatusCode::OK);
+        assert!(
+            one(&after_update, id, "ping").signed_with("********"),
+            "{hooks}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_event_reaches_every_active_hook_that_subscribes_to_it() {
     // Given
     let server = server().await;
