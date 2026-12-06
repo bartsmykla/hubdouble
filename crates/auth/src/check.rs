@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, Grant, Installation, MembershipState, OrgRole, Repo,
-    RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
+    RepoRole, Requirement, Scope, Team, Token, TokenKind, Visibility,
 };
 use hubdouble_store::{Accounts, Apps, Installations, Memberships, Repos, Teams, Tx};
 
@@ -166,16 +167,12 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
         .map(|parent| parent.owner_id)
         .filter(|&org| org != repo.owner_id && is_org(org));
     let teams = tx.table::<Teams>();
-    let mut seen = HashSet::new();
+    let mut walk = ParentWalk::new(teams);
     for team in teams
         .teams_of(user_id)
         .filter(|t| owner_org == Some(t.org_id) || parent_org == Some(t.org_id))
     {
-        let mut current = Some(team);
-        while let Some(t) = current {
-            if !seen.insert(t.id) {
-                break;
-            }
+        walk.up(team, |t| {
             let role = t
                 .repos
                 .iter()
@@ -183,10 +180,48 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
                 .map(|r| r.role)
                 .max();
             best = best.max(role);
-            current = t.parent_id.and_then(|p| teams.get(p));
-        }
+        });
     }
     best
+}
+
+fn parent_chain<'a>(teams: &'a Teams, start: &'a Arc<Team>) -> impl Iterator<Item = &'a Arc<Team>> {
+    std::iter::successors(Some(start), move |t| t.parent_id.and_then(|p| teams.get(p)))
+        .take(teams.len())
+}
+
+struct ParentWalk<'a> {
+    teams: &'a Teams,
+    first: Option<&'a Arc<Team>>,
+    seen: HashSet<i64>,
+}
+
+impl<'a> ParentWalk<'a> {
+    fn new(teams: &'a Teams) -> Self {
+        ParentWalk {
+            teams,
+            first: None,
+            seen: HashSet::new(),
+        }
+    }
+
+    fn up(&mut self, start: &'a Arc<Team>, mut visit: impl FnMut(&'a Arc<Team>)) {
+        let Some(first) = self.first else {
+            self.first = Some(start);
+            parent_chain(self.teams, start).for_each(visit);
+            return;
+        };
+        if self.seen.is_empty() {
+            self.seen
+                .extend(parent_chain(self.teams, first).map(|t| t.id));
+        }
+        for t in parent_chain(self.teams, start) {
+            if !self.seen.insert(t.id) {
+                break;
+            }
+            visit(t);
+        }
+    }
 }
 
 /// The IDs of the repositories where [`repo_role`] gives `user_id` at least write, found in
@@ -221,14 +256,10 @@ pub fn write_repos(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
         ids.extend(repos.children(m.org_id).map(|r| r.id));
     }
     let teams = tx.table::<Teams>();
-    let mut seen = HashSet::new();
+    let mut walk = ParentWalk::new(teams);
     for team in teams.teams_of(user_id).filter(|t| is_org(t.org_id)) {
         let org = team.org_id;
-        let mut current = Some(team);
-        while let Some(t) = current {
-            if !seen.insert(t.id) {
-                break;
-            }
+        walk.up(team, |t| {
             ids.extend(
                 t.repos
                     .iter()
@@ -242,8 +273,7 @@ pub fn write_repos(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
                     })
                     .map(|r| r.id),
             );
-            current = t.parent_id.and_then(|p| teams.get(p));
-        }
+        });
     }
     ids
 }
