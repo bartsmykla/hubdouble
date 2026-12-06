@@ -72,7 +72,11 @@ RUN --network=none --mount=type=cache,target=/src/target \
     && printf '\n%s\nAlert icons of GitHub Octicons (MIT)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
-    && cat notices/octicons >> /licenses/THIRD-PARTY-NOTICES
+    && cat notices/octicons >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\nNamed character references of the HTML Standard (BSD-3-Clause)\n\nUsed by:\n    hubdouble-api-meta\n    hubdouble-api-repos\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/html-entities >> /licenses/THIRD-PARTY-NOTICES
 
 FROM scratch
 COPY --from=build /hubdouble /hubdouble
