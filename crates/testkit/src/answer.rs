@@ -606,11 +606,20 @@ fn decimal(raw: &str) -> bool {
     any
 }
 
-fn builtin_github(request: &str) -> bool {
+fn builtin_account(request: &str) -> bool {
     request
         .strip_prefix("/users/")
         .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(login, _)| login.eq_ignore_ascii_case("github"))
+        .and_then(|(login, _)| {
+            percent_encoding::percent_decode_str(login)
+                .decode_utf8()
+                .ok()
+        })
+        .is_some_and(|login| {
+            ["github", "web-flow"]
+                .iter()
+                .any(|builtin| login.eq_ignore_ascii_case(builtin))
+        })
 }
 
 fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
@@ -647,7 +656,7 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
                     .is_some_and(|(n, t)| {
                         !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && t == tail
                     })
-                    || (builtin_github(request) && target == request)
+                    || (builtin_account(request) && target == request)
             }
             None => target == request,
         };
@@ -1894,9 +1903,10 @@ mod tests {
     }
 
     #[test]
-    fn a_users_list_by_a_written_out_id_or_the_builtin_github_login_keeps_its_link_form() {
-        // Given the canonical ID link of user 1001, and the login link of the built-in `github`
-        // organization, which `docs/fidelity.md` says keeps its pages by login
+    fn a_users_list_by_a_written_out_id_or_a_builtin_login_keeps_its_link_form() {
+        // Given the canonical ID link of user 1001, and the login links of the built-in `github`
+        // organization and `web-flow` user, which `docs/fidelity.md` says keep their pages by
+        // login
         let yes = |_: &str| true;
         let with_link = |link: &str| {
             let mut h = github_headers();
@@ -1923,15 +1933,30 @@ mod tests {
             &exchange("GET", "/users/github/followers", 200, &github, b"[]"),
             &yes,
         );
+        let escaped =
+            with_link(r#"<https://api.github.com/users/%67ithub/followers?page=2>; rel="next""#);
+        let builtin_escaped = check(
+            &exchange("GET", "/users/%67ithub/followers", 200, &escaped, b"[]"),
+            &yes,
+        );
+        let web_flow =
+            with_link(r#"<https://api.github.com/users/web-flow/gpg_keys?page=2>; rel="next""#);
+        let builtin_web_flow = check(
+            &exchange("GET", "/users/web-flow/gpg_keys", 200, &web_flow, b"[]"),
+            &yes,
+        );
         let ordinary = check(
             &exchange("GET", "/users/alice/followers", 200, &other, b"[]"),
             &yes,
         );
 
-        // Then the aliases and `github` pass, and an ordinary user still needs the ID form
+        // Then the aliases and the built-in logins pass, also escaped, and an ordinary user still
+        // needs the ID form
         assert!(padded.is_ok(), "{padded:?}");
         assert!(encoded.is_ok(), "{encoded:?}");
         assert!(builtin.is_ok(), "{builtin:?}");
+        assert!(builtin_escaped.is_ok(), "{builtin_escaped:?}");
+        assert!(builtin_web_flow.is_ok(), "{builtin_web_flow:?}");
         assert!(ordinary.is_err());
     }
 

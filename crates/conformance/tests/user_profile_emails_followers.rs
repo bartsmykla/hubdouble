@@ -1289,6 +1289,29 @@ async fn a_user_list_links_its_pages_by_account_id_and_answers_there() {
 }
 
 #[tokio::test]
+async fn a_users_gists_asked_with_a_trailing_space_link_by_account_id() {
+    // Given the gist list of a user, which takes a login with trailing spaces as that login
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+
+    // When its second page is read with a trailing space after the login
+    let page = anonymous
+        .get("users/alice%20/gists?per_page=1&page=2")
+        .await;
+
+    // Then the page links name the user by account ID, as for the login without the space
+    assert_eq!(page.status.as_u16(), 200);
+    assert!(
+        page.header("link").contains(&format!(
+            "/user/{}/gists?per_page=1&page=1>; rel=\"prev\"",
+            fixture::ALICE_ID
+        )),
+        "{}",
+        page.header("link")
+    );
+}
+
+#[tokio::test]
 async fn the_ghost_users_lists_link_and_answer_by_its_account_id() {
     // Given GitHub's ghost user, which no seed entry holds
     let server = start().await;

@@ -1525,7 +1525,7 @@ fn missing_environment(
 
 fn user_link_path(tx: &Tx, r: &RestRequest<'_>) -> Option<String> {
     let (_, tail) = r.api_path.strip_prefix("/users/")?.split_once('/')?;
-    let login = r.params.get("username")?;
+    let login = r.params.get("username")?.trim_end_matches(' ');
     let id = match tx.table::<Accounts>().by_login(login) {
         Some(account) => account.id,
         None if Account::is_ghost(0, login) => Account::ghost().id,
