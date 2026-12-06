@@ -616,3 +616,51 @@ async fn the_redirect_of_a_branch_renamed_into_a_path_reaches_that_branch() {
     assert_eq!(followed.status, StatusCode::OK, "{:?}", followed.json());
     assert_eq!(followed.json()["name"], "feature/protection");
 }
+
+fn default_branch_check(enforce_on_create: bool) -> Value {
+    json!({"kind": "ruleset", "repository": "acme/public", "name": "ci on the default",
+           "target": "branch", "enforcement": "active", "bypass_actors": [],
+           "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+           "rules": [{"type": "required_status_checks", "parameters": {
+               "strict_required_status_checks_policy": false,
+               "do_not_enforce_on_create": !enforce_on_create,
+               "required_status_checks": [{"context": "ci"}]}}]})
+}
+
+#[tokio::test]
+async fn a_required_check_on_the_default_branch_holds_its_rename_until_it_passes() {
+    // Given a required check ci on the default branch, enforced on creation, on one server
+    // with ci not run, on one with ci passed on main's tip, and on one that skips creations
+    let unmet = server_with("write", &[default_branch_check(true)]).await;
+    let met = server_with("write", &[default_branch_check(true)]).await;
+    let skipped = server_with("write", &[default_branch_check(false)]).await;
+    let alice = |s: &TestServer| GoGithub::new(s).with_token(ALICE_TOKEN);
+    let main = tip(&alice(&met), "main").await.json()["commit"]["sha"].clone();
+    let status = alice(&met)
+        .post(
+            &format!(
+                "repos/acme/public/statuses/{}",
+                main.as_str().unwrap_or_default()
+            ),
+            &json!({"state": "success", "context": "ci"}),
+        )
+        .await;
+    assert_eq!(status.status, StatusCode::CREATED);
+
+    // When the admin renames main to trunk on each
+    let body = json!({"new_name": "trunk"});
+    let refused = rename(&alice(&unmet), "main", &body).await;
+    let passed = rename(&alice(&met), "main", &body).await;
+    let not_enforced = rename(&alice(&skipped), "main", &body).await;
+
+    // Then the rename waits for the check, as docs/fidelity.md records for the creation rules
+    // a rename runs, and the rule's do_not_enforce_on_create lets it through
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(passed.status, StatusCode::CREATED, "{:?}", passed.json());
+    assert_eq!(
+        not_enforced.status,
+        StatusCode::CREATED,
+        "{:?}",
+        not_enforced.json()
+    );
+}
