@@ -1485,6 +1485,69 @@ async fn a_scoped_app_user_token_reaches_only_the_invitations_of_its_repositorie
 }
 
 #[tokio::test]
+async fn a_scoped_app_user_token_accepts_an_invitation_only_with_its_own_administration_write() {
+    // Given dave's invitation to acme/public, an App with administration write installed on
+    // all of acme, and dave's user token of it scoped to acme/public with administration read
+    let server = start(vec![
+        json!({"kind": "app", "id": 4071, "slug": "reader-app", "owner": fixture::CAROL,
+               "public_key": fixture::APP_PUBLIC_KEY,
+               "permissions": {"administration": "write", "metadata": "read"}, "events": []}),
+        json!({"kind": "installation", "id": 5072, "app": "reader-app", "account": fixture::ORG,
+               "permissions": {"administration": "write", "metadata": "read"}}),
+    ])
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghu_dave_scoped_to_read".to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(4071),
+                installation_id: Some(5072),
+                user_id: Some(1004),
+                repo_ids: Some(vec![fixture::PUBLIC_REPO_ID]),
+                permissions: BTreeMap::from([("administration".to_owned(), Access::Read)]),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the scoped user token: {e}"));
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/dave"), &json!({})).await,
+        201,
+    );
+    let scoped = user(&server, "ghu_dave_scoped_to_read");
+
+    // When the token lists dave's invitations and accepts the one to acme/public
+    let listed = checked(&scoped.get("user/repository_invitations").await, 200);
+    let accepted = scoped
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then it sees the invitation but may not accept it, as a scoped token holds the
+    // permissions it was given and no more than its installation's: the acceptance answers
+    // 403 naming administration write
+    assert_eq!(ids(&listed), ids(&json!([invitation])));
+    checked(&accepted, 403);
+    assert_eq!(
+        accepted.header("x-accepted-github-permissions"),
+        "administration=write"
+    );
+}
+
+#[tokio::test]
 async fn an_admin_invitation_to_a_repository_moved_to_a_person_grants_write() {
     // Given dave's admin invitation to acme/public, after which the repository moves to alice
     let server = start(vec![]).await;
