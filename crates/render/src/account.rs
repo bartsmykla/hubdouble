@@ -240,25 +240,3 @@ pub struct TeamMembership {
     pub role: &'static str,
     pub state: &'static str,
 }
-
-impl TeamMembership {
-    #[must_use]
-    pub fn new(
-        urls: &Urls,
-        t: &m::Team,
-        member: &m::TeamMember,
-        user: &m::Account,
-    ) -> TeamMembership {
-        TeamMembership {
-            url: url!(
-                "{}/organizations/{}/team/{}/memberships/{}",
-                urls.api,
-                t.org_id,
-                t.id,
-                user.login
-            ),
-            role: member.role.as_str(),
-            state: "active",
-        }
-    }
-}
