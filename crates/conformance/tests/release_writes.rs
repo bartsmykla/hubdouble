@@ -1454,6 +1454,41 @@ fn merged_pull(
 }
 
 #[tokio::test]
+async fn generated_notes_of_a_second_release_on_the_same_commit_start_at_the_first() {
+    // Given bob's pull request merged as the feature commit, released as v2.0.0 there
+    let server = start(Vec::new()).await;
+    merged_pull(
+        &server,
+        (PUBLIC_REPO_ID, 1),
+        BOB_ID,
+        "Add the feature",
+        branch_tip(&server, "feature"),
+    );
+    create(
+        &server,
+        &json!({"tag_name": "v2.0.0", "target_commitish": "feature"}),
+    )
+    .await;
+    let web = format!("{}/acme/public", server.server.services().config.web_url);
+
+    // When alice asks for the notes of v2.0.1 on the same commit, without a previous tag
+    let answer = alice(&server)
+        .post(
+            &format!("{RELEASES}/generate-notes"),
+            &json!({"tag_name": "v2.0.1", "target_commitish": "feature"}),
+        )
+        .await;
+
+    // Then v2.0.0, whose tag is in the history of that commit, is the previous release, so
+    // the pull request that v2.0.0 released is not listed again
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.json()["body"],
+        json!(format!("**Full Changelog**: {web}/compare/v2.0.0...v2.0.1"))
+    );
+}
+
+#[tokio::test]
 async fn generated_notes_list_the_pulls_merged_since_the_previous_release() {
     // Given a release of v1.0.0 on main, and bob's pull request merged as the feature commit
     let server = start(Vec::new()).await;
