@@ -92,6 +92,37 @@ async fn a_pull_request_body_takes_at_most_65536_characters() {
 }
 
 #[tokio::test]
+async fn a_seeded_pull_request_takes_no_id_that_an_issue_holds() {
+    // Given PR 1, whose issue holds one ID of the global sequence
+    let server = fixture().entry(seeded("develop", false)).start().await;
+    let issue_id = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<Issues>()
+                .by_number(fixture::PUBLIC_REPO_ID, 1)
+                .map(|i| i.id))
+        })
+        .unwrap()
+        .unwrap();
+
+    // When an admin seeds a second pull request with that ID as its pull request ID
+    let mut taken = seeded("main", false);
+    taken["id"] = json!(issue_id);
+    let answer = server
+        .admin(Method::POST, "pull_request", Some(&taken))
+        .await;
+
+    // Then the ID is refused as taken, as plan 4.7 says, and no second pull request exists
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let alice = writer(&server);
+    let all = get(&alice, &format!("{PULLS}?state=all"), "pulls/list").await;
+    assert_eq!(all.as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
 async fn only_the_author_or_a_writer_edits_a_pull_request() {
     // Given PR 1 by alice and PR 2 by carol, who has no role on acme/public
     let mut by_carol = seeded("develop", false);

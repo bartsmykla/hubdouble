@@ -755,6 +755,8 @@ fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
         })
 }
 
+const FREE_ACTION_EVENTS: [&str; 1] = ["repository_dispatch"];
+
 /// Validates a webhook payload against octokit's schema for `event` and `action`
 /// (`issue_comment$created`, or `push$event` for an event without actions), or, for an action
 /// that octokit's last release predates, against the payload schema of the pinned
@@ -769,6 +771,7 @@ pub fn webhook_payload(
     payload: &Value,
 ) -> Result<(), Vec<String>> {
     let (schema, registry) = &*OCTOKIT_REGISTRY;
+    let action = action.filter(|_| !FREE_ACTION_EVENTS.contains(&event));
     let name = format!("{event}${}", action.unwrap_or("event"));
     if schema
         .pointer(&format!(
@@ -1194,6 +1197,31 @@ mod tests {
         // Then
         assert_eq!(in_feed, Ok(()));
         assert!(elsewhere.is_err());
+    }
+
+    #[test]
+    fn a_repository_dispatch_of_any_event_type_is_checked_against_its_one_schema() {
+        // Given repository_dispatch payloads whose action is the event_type the sender chose,
+        // as GitHub's docs describe it, one well formed and one without its branch
+        let good = json!({"action": "deploy", "branch": "main", "client_payload": {"a": 1},
+                          "repository": {}, "sender": {}, "installation": {"id": 1}});
+        let mut broken = good.clone();
+        if let Some(members) = broken.as_object_mut() {
+            members.remove("branch");
+        }
+        let mut errors = Vec::new();
+        for payload in [&good, &broken] {
+            // When the payload is checked with its own action and with none
+            let as_sent = webhook_payload("repository_dispatch", Some("deploy"), payload);
+            let as_event = webhook_payload("repository_dispatch", None, payload);
+
+            // Then both are checked against octokit's one repository_dispatch schema
+            assert_eq!(as_sent, as_event, "{payload}");
+            errors.push(as_sent.err().unwrap_or_default().len());
+        }
+
+        // Then the schema finds the missing branch
+        assert!(errors[1] > errors[0], "{errors:?}");
     }
 
     #[test]

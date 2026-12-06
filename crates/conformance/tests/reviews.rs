@@ -680,11 +680,17 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
     assert_eq!(threads[1]["isOutdated"], true);
     assert!(threads[1]["line"].is_null());
 
+    // When the head is force-pushed back to the first commit, which keeps the line of the first
+    // thread
     reset_feature(&server, &first);
+
+    // Then the thread follows its line back to line 1, as live rust-lang/rust comment 4809873958
+    // of pull request 167079 kept its line through a force push that changed its file (gh api GET,
+    // 2026-12-06)
     let data = graphql(&api, doc!("threadOpenings"), &vars).await;
     let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
-    assert_eq!(threads[0]["isOutdated"], true);
-    assert!(threads[0]["line"].is_null());
+    assert_eq!(threads[0]["isOutdated"], false);
+    assert_eq!(threads[0]["line"], 1);
 }
 
 #[tokio::test]
@@ -754,7 +760,9 @@ async fn a_comment_on_an_older_commit_takes_the_later_changes_of_its_line() {
         add
     );
 
-    // Then the comment on line 1 is on line 2 of the head, the comment on line 2 is outdated,
+    // Then the comment on line 1 is on line 2 of the head, the comment on line 2 is outdated
+    // and keeps the commit it was made on, as live GitHub answers an outdated comment with the
+    // commit it had when it became outdated (cli/cli pull request 15268, gh api GET, 2026-12-06),
     // and both keep their first line and commit
     let comments = rest!(
         client,
@@ -777,6 +785,6 @@ async fn a_comment_on_an_older_commit_takes_the_later_changes_of_its_line() {
     );
     assert_eq!(
         place(&comments[1]),
-        [Value::Null, json!(2), json!(head), json!(first)]
+        [Value::Null, json!(2), json!(first), json!(first)]
     );
 }

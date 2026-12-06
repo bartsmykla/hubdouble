@@ -1385,7 +1385,7 @@ async fn a_push_that_makes_the_file_of_a_thread_binary_outdates_it() {
 async fn topic_thread_is_outdated(alice: &GoGithub) {
     let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
     assert_eq!(comments[0]["line"], Value::Null, "{comments}");
-    assert_eq!(comments[0]["position"], Value::Null, "{comments}");
+    assert_eq!(comments[0]["position"], 1, "{comments}");
     let threads = Graphql::new(alice.clone())
         .query(
             "query { repository(owner: \"acme\", name: \"public\") { pullRequest(number: 2) {

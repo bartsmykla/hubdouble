@@ -10,8 +10,8 @@ use hubdouble_store::{Deleted, Issues, Repos, Teams};
 use hubdouble_testkit::{GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 use support::{
-    PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, update_feature,
-    webhook,
+    PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, reset_feature,
+    update_feature, webhook,
 };
 
 const LINE_FIELDS: [&str; 7] = [
@@ -325,6 +325,90 @@ async fn outdated_and_file_comments_list_at_position_one() {
     let whole_file = check(&whole_file, 200, "pulls/list-comments-for-review");
     assert_eq!(whole_file[0]["position"], 1);
     assert_eq!(whole_file[0]["original_position"], 1);
+}
+
+#[tokio::test]
+async fn every_review_comment_answer_gives_an_outdated_comment_position_one_and_its_commit() {
+    // Given a review whose two line comments one push moves and a later push outdates
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let sha = head_sha(&server);
+    review_with_two_comments(&alice, &sha).await;
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let moved = head_sha(&server);
+    update_feature(&server, "other\nmiddle\nend\n");
+    assert_ne!(head_sha(&server), moved);
+
+    // When the comments are read one by one, through the pull request and through the repository
+    let of_pull = alice.get(&format!("{PULL}/comments")).await;
+    let of_pull = check(&of_pull, 200, "pulls/list-review-comments");
+    let of_repo = alice.get("repos/acme/public/pulls/comments").await;
+    let of_repo = check(&of_repo, 200, "pulls/list-review-comments-for-repo");
+    let mut one_by_one = Vec::new();
+    for comment in of_pull.as_array().unwrap() {
+        let path = format!("repos/acme/public/pulls/comments/{}", comment["id"]);
+        let answer = alice.get(&path).await;
+        one_by_one.push(check(&answer, 200, "pulls/get-review-comment"));
+    }
+
+    // Then each answer gives each outdated comment position 1 and the commit it had when the push
+    // outdated it, neither the head nor the commit it was made on, as live cli/cli comments
+    // 4814277855 and 4814277841 of pull request 15268 answer on all three routes (position 1, commit
+    // dea5a19 while the head is f331803) and live rust-lang/rust comment 4680735045 answers commit
+    // 9c04d1ae while its original commit is 82dd8063 (gh api GET, 2026-12-06)
+    let answers = [of_pull.clone(), of_repo, Value::Array(one_by_one)];
+    for answer in &answers {
+        let comments = answer.as_array().unwrap();
+        assert_eq!(comments.len(), 2, "{answer}");
+        for comment in comments {
+            assert_eq!(comment["line"], Value::Null, "{comment}");
+            assert_eq!(comment["position"], 1, "{comment}");
+            assert_eq!(comment["commit_id"], json!(moved), "{comment}");
+            assert_eq!(comment["original_commit_id"], json!(sha), "{comment}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_force_push_that_keeps_the_lines_of_comments_moves_them() {
+    // Given a commit off the first head that inserts a line above the file, a head reset to the
+    // first commit and moved one commit on, and comments on its lines 1 and 3
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let first = head_sha(&server);
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let elsewhere = head_sha(&server);
+    reset_feature(&server, &first);
+    update_feature(&server, "first\nmiddle\nlast\nend\n");
+    let review = review_with_two_comments(&alice, &head_sha(&server)).await;
+
+    // When the head is force-pushed to the other commit, which keeps both lines one line lower
+    reset_feature(&server, &elsewhere);
+    let answer = alice.get(&format!("{PULL}/comments")).await;
+
+    // Then neither comment is outdated: each is on its line in the new head, as live
+    // rust-lang/rust comment 4809873958 of pull request 167079 stayed on its line, moved from 91
+    // to 92, through a force push that changed its file (gh api GET, 2026-12-06)
+    let listed = check(&answer, 200, "pulls/list-review-comments");
+    let lines: Vec<(&Value, &Value)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["line"], &c["commit_id"]))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (&json!(2), &json!(elsewhere)),
+            (&json!(4), &json!(elsewhere))
+        ],
+        "{listed}"
+    );
+    let of_review = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+    let of_review = check(&of_review, 200, "pulls/list-comments-for-review");
+    assert_eq!(of_review[0]["position"], 2, "{of_review}");
 }
 
 #[tokio::test]

@@ -831,6 +831,38 @@ fn repository_events(c: &mut Criterion) {
         },
     );
     relationship_lists(c, ISSUES, &query, &read, &call);
+    pull_state_events(c, &query, &read, &call);
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn pull_state_events(
+    c: &mut Criterion,
+    query: &Query,
+    read: &dyn Fn(&str, &Query) -> Reply,
+    call: &dyn Fn(Method, &str, &Query, &Bytes) -> Reply,
+) {
+    const CHANGES: usize = 200;
+    let open = Bytes::from(r#"{"title":"t","head":"feature","base":"main"}"#);
+    let created = call(Method::POST, "/repos/alice/public/pulls", query, &open);
+    let pull: serde_json::Value = serde_json::from_slice(&created.body).unwrap();
+    let path = format!("/repos/alice/public/pulls/{}", pull["number"]);
+    for _ in 0..CHANGES {
+        for state in ["closed", "open"] {
+            let body = Bytes::from(format!(r#"{{"state":"{state}"}}"#));
+            call(Method::PATCH, &path, query, &body);
+        }
+    }
+    let events = format!("/repos/alice/public/issues/{}/events", pull["number"]);
+    let listed: serde_json::Value = serde_json::from_slice(&read(&events, query).body).unwrap();
+    assert_eq!(listed.as_array().map(Vec::len), Some(30));
+    c.bench_function(
+        "issues_list_page_of_30_events_of_a_pull_request_with_400_state_changes",
+        |b| b.iter(|| black_box(read(&events, query))),
+    );
+    c.bench_function(
+        "issues_list_page_of_30_repository_events_beside_400_pull_request_state_changes",
+        |b| b.iter(|| black_box(read("/repos/alice/public/issues/events", query))),
+    );
 }
 
 criterion_group!(
