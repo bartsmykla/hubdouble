@@ -1,7 +1,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
-use hubdouble_testkit::fixture::ALICE_TOKEN;
+use hubdouble_git::{EntryMode, FileChange, Signature};
+use hubdouble_testkit::fixture::{ALICE_ID, ALICE_TOKEN, PUBLIC_REPO_ID};
 use hubdouble_testkit::{Answer, GoGithub, TestServer};
 use serde_json::{Value, json};
 
@@ -217,4 +218,93 @@ async fn an_empty_repository_has_no_readme() {
             .ends_with("#get-a-repository-readme-for-a-directory"),
         "{docs}"
     );
+}
+
+fn commit_on_main(s: &TestServer, changes: &[(&str, &str, EntryMode)], message: &str) {
+    let services = s.server.services();
+    services
+        .store
+        .update_quiet(|tx| {
+            let main = services
+                .git
+                .resolve_ref(tx, PUBLIC_REPO_ID, "refs/heads/main")?;
+            let changes: Vec<FileChange> = changes
+                .iter()
+                .map(|(path, data, mode)| FileChange::Write {
+                    path: (*path).into(),
+                    data: data.as_bytes().into(),
+                    mode: *mode,
+                })
+                .collect();
+            Ok(services.git.commit(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "main",
+                Some(main),
+                &changes,
+                message,
+                &Signature::seed(),
+                &Signature::seed(),
+                false,
+            )?)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[tokio::test]
+async fn a_readme_that_is_a_symlink_names_the_blob_it_sends() {
+    // Given docs/README.md, a symlink to ../guide.md
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    commit_on_main(
+        &s,
+        &[
+            ("guide.md", "# Guide\n", EntryMode::File),
+            ("docs/README.md", "../guide.md", EntryMode::Symlink),
+        ],
+        "link the readme",
+    );
+    let guide = client
+        .get("repos/acme/public/contents/guide.md")
+        .await
+        .json()["sha"]
+        .clone();
+
+    // When the readme of docs is read, then only the target changes and it is read again
+    let before = client.get("repos/acme/public/readme/docs").await;
+    commit_on_main(
+        &s,
+        &[("guide.md", "# Guide, changed\n", EntryMode::File)],
+        "edit the guide",
+    );
+    let changed = client
+        .get("repos/acme/public/contents/guide.md")
+        .await
+        .json()["sha"]
+        .clone();
+    let after = client.get("repos/acme/public/readme/docs").await;
+
+    // Then the answer keeps the symlink's path but names the target's blob in sha, git_url and
+    // ETag, so a change of the target alone changes them, as live vercel/next.js answers its
+    // symlinked readme.md (readme sha and ETag 5784281f, the blob of packages/next/README.md, 2026-12-05)
+    let before_body = readme(&before);
+    assert_eq!(before_body["path"], "docs/README.md");
+    assert_eq!(before_body["sha"], guide);
+    let git_url = before_body["git_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        git_url.ends_with(guide.as_str().unwrap_or_default()),
+        "{git_url}"
+    );
+    let etag = before.header("etag");
+    assert_eq!(
+        etag.trim_start_matches("W/"),
+        format!("\"{}\"", guide.as_str().unwrap_or_default()),
+        "{etag}"
+    );
+    assert_eq!(readme(&after)["sha"], changed);
+    assert_ne!(before.header("etag"), after.header("etag"));
 }

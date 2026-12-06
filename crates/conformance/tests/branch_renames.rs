@@ -558,3 +558,61 @@ async fn the_redirect_of_a_renamed_branch_escapes_its_new_name() {
         "{location}"
     );
 }
+
+#[tokio::test]
+async fn a_default_branch_rename_judges_the_new_name_as_the_default_branch() {
+    // Given a ruleset that restricts creating any branch but the default branch
+    let s = server_with(
+        "write",
+        &[
+            json!({"kind": "ruleset", "repository": "acme/public", "name": "no new branches",
+                 "target": "branch", "enforcement": "active", "bypass_actors": [],
+                 "conditions": {"ref_name": {"include": ["~ALL"], "exclude": ["~DEFAULT_BRANCH"]}},
+                 "rules": [{"type": "creation"}]}),
+        ],
+    )
+    .await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When an admin renames main, the default branch, and then renames feature
+    let default = rename(&client, "main", &json!({"new_name": "trunk"})).await;
+    let other = rename(&client, "feature", &json!({"new_name": "feature-2"})).await;
+
+    // Then trunk is judged as the default branch it becomes, as the organization rename docs judge
+    // "the new branch name" by the rulesets that target it after the rename, so the rule leaves it
+    // out, while the rename of feature creates a branch the rule restricts
+    assert_eq!(default.status, StatusCode::CREATED, "{:?}", default.json());
+    assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn the_redirect_of_a_branch_renamed_into_a_path_reaches_that_branch() {
+    // Given feature renamed to feature/protection, whose unescaped path is the protection route of feature
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let renamed = rename(
+        &client,
+        "feature",
+        &json!({"new_name": "feature/protection"}),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::CREATED, "{:?}", renamed.json());
+
+    // When the old name is read and its Location is followed
+    let moved = tip(&client, "feature").await;
+    assert_eq!(moved.status, StatusCode::MOVED_PERMANENTLY);
+    let location = moved.header("location").to_owned();
+    let path = location
+        .split_once("/repos/")
+        .map_or_else(String::new, |(_, rest)| format!("repos/{rest}"));
+    let followed = client.get(&path).await;
+
+    // Then the redirect names the branch with its slash escaped and answers the renamed branch,
+    // not the protection of a branch called feature
+    assert!(
+        location.ends_with("/repos/acme/public/branches/feature%2Fprotection"),
+        "{location}"
+    );
+    assert_eq!(followed.status, StatusCode::OK, "{:?}", followed.json());
+    assert_eq!(followed.json()["name"], "feature/protection");
+}
