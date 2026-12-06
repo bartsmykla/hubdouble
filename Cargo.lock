@@ -1959,17 +1959,6 @@ dependencies = [
 
 [[package]]
 name = "gix-hashtable"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f66822aee11ccb28d6a2e63b587254e578fb52a138bd5806b58d8560125592b"
-dependencies = [
- "gix-hash 0.28.1",
- "hashbrown 0.17.2",
- "parking_lot 0.12.5",
-]
-
-[[package]]
-name = "gix-hashtable"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "647aa884e63e533c8f5dc32ee7f47a3ed3bc268abdb6ba0312168c238899cde0"
@@ -2005,24 +1994,6 @@ dependencies = [
 
 [[package]]
 name = "gix-object"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beaf9086dd00b9d2a177ca3ae83210ce926cee7c0faa112e053851221cd8f94d"
-dependencies = [
- "bstr",
- "gix-actor 0.44.1",
- "gix-date 0.18.1",
- "gix-error",
- "gix-hash 0.28.1",
- "gix-hashtable 0.18.1",
- "gix-utils",
- "gix-validate",
- "itoa",
- "smallvec",
-]
-
-[[package]]
-name = "gix-object"
 version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "902209f89e8f90fb347bb34eaf79b5bd0f4f1d998e7996bfa87cf7efb9b00cb8"
@@ -2032,7 +2003,7 @@ dependencies = [
  "gix-date 0.19.0",
  "gix-error",
  "gix-hash 0.29.0",
- "gix-hashtable 0.19.0",
+ "gix-hashtable",
  "gix-utils",
  "gix-validate",
  "itoa",
@@ -2072,7 +2043,7 @@ dependencies = [
  "gix-fs",
  "gix-hash 0.29.0",
  "gix-lock",
- "gix-object 0.67.0",
+ "gix-object",
  "gix-parallel",
  "gix-path",
  "gix-utils",
@@ -2945,7 +2916,7 @@ dependencies = [
  "git2",
  "gix-actor 0.44.1",
  "gix-hash 0.28.1",
- "gix-object 0.66.1",
+ "gix-object",
  "hubdouble-hooks",
  "hubdouble-model",
  "hubdouble-render",
