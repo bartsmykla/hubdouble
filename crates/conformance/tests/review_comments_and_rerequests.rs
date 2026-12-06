@@ -328,6 +328,48 @@ async fn outdated_and_file_comments_list_at_position_one() {
 }
 
 #[tokio::test]
+async fn every_review_comment_answer_gives_an_outdated_comment_position_one_and_its_commit() {
+    // Given a review whose two line comments one push moves and a later push outdates
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let sha = head_sha(&server);
+    review_with_two_comments(&alice, &sha).await;
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let moved = head_sha(&server);
+    update_feature(&server, "other\nmiddle\nend\n");
+    assert_ne!(head_sha(&server), moved);
+
+    // When the comments are read one by one, through the pull request and through the repository
+    let of_pull = alice.get(&format!("{PULL}/comments")).await;
+    let of_pull = check(&of_pull, 200, "pulls/list-review-comments");
+    let of_repo = alice.get("repos/acme/public/pulls/comments").await;
+    let of_repo = check(&of_repo, 200, "pulls/list-review-comments-for-repo");
+    let mut one_by_one = Vec::new();
+    for comment in of_pull.as_array().unwrap() {
+        let path = format!("repos/acme/public/pulls/comments/{}", comment["id"]);
+        let answer = alice.get(&path).await;
+        one_by_one.push(check(&answer, 200, "pulls/get-review-comment"));
+    }
+
+    // Then each answer gives each outdated comment position 1 and the commit it had when the push
+    // outdated it, neither the head nor the commit it was made on, as live cli/cli comments
+    // 4814277855 and 4814277841 of pull request 15268 answer on all three routes (position 1, commit
+    // dea5a19 while the head is f331803) and live rust-lang/rust comment 4680735045 answers commit
+    // 9c04d1ae while its original commit is 82dd8063 (gh api GET, 2026-12-06)
+    let answers = [of_pull.clone(), of_repo, Value::Array(one_by_one)];
+    for answer in &answers {
+        let comments = answer.as_array().unwrap();
+        assert_eq!(comments.len(), 2, "{answer}");
+        for comment in comments {
+            assert_eq!(comment["line"], Value::Null, "{comment}");
+            assert_eq!(comment["position"], 1, "{comment}");
+            assert_eq!(comment["commit_id"], json!(moved), "{comment}");
+            assert_eq!(comment["original_commit_id"], json!(sha), "{comment}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn comments_that_a_push_moves_and_keeps_list_their_new_diff_position() {
     // Given comments on the first and last line of src/feature.txt, a file the pull request adds, so its diff is
     // one hunk of added lines where line n is at position n
