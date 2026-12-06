@@ -64,7 +64,7 @@ foldhash = { version = "=0.2.0", default-features = false }
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"] }
 gix-actor = "=0.45.0"
 gix-config = "=0.63.0"
-gix-hash = "=0.28.1"
+gix-hash = "=0.29.0"
 gix-object = "=0.67.0"
 hmac = "=0.13.0"
 http = "=1.6.0"
