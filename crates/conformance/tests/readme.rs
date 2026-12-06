@@ -116,6 +116,35 @@ async fn the_readme_of_a_directory_is_read_only_in_that_directory() {
 }
 
 #[tokio::test]
+async fn a_readme_directory_takes_one_leading_and_two_trailing_slashes() {
+    // Given README files at the root and in docs
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When the directory is named with leading and trailing slashes, as live cli/cli answered on 2026-12-06
+    let mut got = Vec::new();
+    for (dir, wanted) in [
+        ("%2Fdocs", StatusCode::OK),
+        ("docs%2F%2F", StatusCode::OK),
+        ("%2Fdocs%2F%2F", StatusCode::OK),
+        ("%2F%2F", StatusCode::NOT_FOUND),
+        ("%2F%2Fdocs", StatusCode::NOT_FOUND),
+        ("docs%2F%2F%2F", StatusCode::NOT_FOUND),
+        ("%2Fdocs%2F%2F%2F", StatusCode::NOT_FOUND),
+    ] {
+        let answer = client
+            .get(&format!("repos/acme/everywhere/readme/{dir}"))
+            .await;
+        got.push((dir, answer.status, wanted));
+    }
+
+    // Then one leading and up to two trailing slashes name the directory, and more name none
+    for (dir, status, wanted) in got {
+        assert_eq!(status, wanted, "readme/{dir}");
+    }
+}
+
+#[tokio::test]
 async fn the_readme_is_read_at_a_ref() {
     // Given acme/public, whose README.md is on every branch
     let s = server().await;
