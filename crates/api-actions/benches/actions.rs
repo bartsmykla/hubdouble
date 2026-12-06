@@ -215,7 +215,7 @@ const REPOS: i64 = 1000;
 const FIRST_REPO: i64 = 1000;
 const ORG_SECRETS: usize = 1000;
 const OWNER_SECRETS: usize = 100;
-const SELECTED: usize = 100;
+const SELECTED: i64 = 100;
 const REPO_PATH: &str = "/repos/acme/r0/actions/secrets";
 const ENV_PATH: &str = "/repos/acme/r0/environments/production/secrets";
 const ORG_PATH: &str = "/orgs/acme/actions/secrets";
@@ -486,50 +486,69 @@ fn secrets_world() -> World {
 
 fn secrets(c: &mut Criterion) {
     let world = secrets_world();
-    for (name, path, query) in [
+    for (name, path, query, total) in [
         (
             "actions/list-repo-secrets 100 of 100",
             REPO_PATH,
             "per_page=100",
+            Some(100),
         ),
         (
             "actions/list-environment-secrets 100 of 100",
             ENV_PATH,
             "per_page=100",
+            Some(100),
         ),
         (
             "actions/list-org-secrets 100 of 1000",
             ORG_PATH,
             "per_page=100",
+            Some(1000),
         ),
         (
             "actions/list-selected-repos-for-org-secret 100 of 1000",
             "/orgs/acme/actions/secrets/SHARED/repositories",
             "per_page=100",
+            Some(1000),
         ),
         (
             "actions/get-repo-public-key",
             "/repos/acme/r0/actions/secrets/public-key",
             "",
+            None,
         ),
         (
             "actions/get-environment-public-key",
             "/repos/acme/r0/environments/production/secrets/public-key",
             "",
+            None,
         ),
         (
             "actions/get-org-public-key",
             "/orgs/acme/actions/secrets/public-key",
             "",
+            None,
+        ),
+        (
+            "actions/list-repo-organization-secrets 100 of 1000",
+            "/repos/acme/r0/actions/organization-secrets",
+            "per_page=100",
+            Some(1000),
         ),
     ] {
         let call = world.prepare(Method::GET, path, query, Bytes::new());
+        let reply = world.run(&call);
+        assert_eq!(reply.status, StatusCode::OK, "{name}");
+        if let Some(total) = total {
+            let body: Value = serde_json::from_slice(&reply.body).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(body["total_count"], total, "{name}");
+        }
         c.bench_function(name, |b| {
             b.iter(|| black_box(world.run(&call)));
         });
     }
     let repo_write = world.sealed(REPO_PATH, &json!({}));
-    let ids: Vec<i64> = (FIRST_REPO..FIRST_REPO + i64::try_from(SELECTED).unwrap_or(0)).collect();
+    let ids: Vec<i64> = (FIRST_REPO..FIRST_REPO + SELECTED).collect();
     let org_write = world.sealed(
         ORG_PATH,
         &json!({"visibility": "selected", "selected_repository_ids": ids}),
