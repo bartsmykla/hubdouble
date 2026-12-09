@@ -51,7 +51,7 @@ hubdouble-spec = { path = "crates/spec" }
 hubdouble-store = { path = "crates/store" }
 hubdouble-testkit = { path = "crates/testkit" }
 
-apollo-compiler = "=1.33.1"
+apollo-compiler = "=1.33.2"
 base64 = "=0.23.1"
 bytes = "=1.12.2"
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng"] }
