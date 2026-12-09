@@ -125,9 +125,9 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "apollo-compiler"
-version = "1.33.1"
+version = "1.33.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f434213000d555645e09bb7c521283f6a0f324ac57497854345fda70a972ec9"
+checksum = "7f2495824f38feed83efc42fa546fedcd1e3f1b283ad7b370628a53785c658df"
 dependencies = [
  "ahash",
  "apollo-parser",
